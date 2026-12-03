@@ -925,6 +925,8 @@ class VoiceClient(VoiceProtocol):
         16-bit stereo PCM and written to ``sink`` under the participant's user ID.
         Only audio received after this call is written, and no silence is inserted
         between talking: the tracks of different users are not time-aligned.
+        Recording starts when receiving is up; to not lose the beginning, turn
+        receiving on in advance (assign :attr:`on_receive_track`).
 
         .. versionadded:: 2.0
 

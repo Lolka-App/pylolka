@@ -118,7 +118,7 @@ over right away.
 
 To keep a bot with many rooms light:
 
-- play through ``FFmpegOpusAudio`` (better, ``FFmpegOpusAudio.from_probe``: Opus and WebM sources are then
+- play through ``FFmpegOpusAudio`` (better, ``FFmpegOpusAudio.from_probe``: Opus sources (also Opus in WebM) are then
   copied with ``-c:a copy`` without any re-encoding); ``FFmpegPCMAudio`` costs more, and ``PCMVolumeTransformer``
   costs more still because it scales every sample in Python;
 - set the volume in ffmpeg: ``FFmpegOpusAudio(..., options="-af volume=0.5")``;
@@ -175,6 +175,7 @@ keep a reference to the sink yourself:
 
 The sink is finalized (e.g. mp3/ogg conversion through ffmpeg) in a worker thread, so the bot stays responsive.
 
+Recording starts when receiving is up; to not lose the beginning, turn receiving on in advance (assign ``on_receive_track``).
 Recording and ``on_receive_track`` can be used together. Raw UDP helpers (``send_audio_packet``) are not
 available over WebRTC — use ``vc.play()`` with an audio source.
 

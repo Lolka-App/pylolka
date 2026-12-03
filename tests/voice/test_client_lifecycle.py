@@ -458,3 +458,39 @@ async def test_recording_gets_tracks_that_were_consumed_before_it_started():
     vc.stop_recording()
     await asyncio.sleep(0.2)
     assert 7 in sink.audio_data
+
+
+async def test_recording_of_participants_who_are_already_in_the_channel_survives_a_move():
+    from lolka.sinks import WaveSink
+    from .test_webrtc import _QueueTrack, _frame
+
+    vc, _ = make_vc()
+    first, second = _QueueTrack(), _QueueTrack()
+    vc._handle_track(first, 5, "p1")
+    vc._handle_track(second, 6, "p2")
+    done = []
+    sink = WaveSink()
+    vc.start_recording(sink, done.append)  # no on_receive_track
+    for _ in range(5):
+        first.queue.put_nowait(_frame(1))
+        second.queue.put_nowait(_frame(1))
+    await asyncio.sleep(0.3)
+
+    # the move: the new session brings the same participants under new producers
+    await vc.on_voice_server_update(vserveru("t2", "ep2"))
+    await wait_for(lambda: len(FakeConn.instances) == 2 and FakeConn.instances[1].started)
+    assert FakeConn.instances[1].kwargs["receive"] is True
+    moved = _QueueTrack()
+    vc._handle_track(moved, "5", "p1b")
+    assert "p1b" in vc._record_tasks
+    before = sink.audio_data[5].file.getbuffer().nbytes
+    for _ in range(5):
+        moved.queue.put_nowait(_frame(1))
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.2)
+
+    vc.stop_recording()
+    await wait_for(lambda: done)
+    assert set(sink.audio_data) == {5, 6}
+    assert done == [None]
+    assert sink.audio_data[5].file.getbuffer().nbytes > before  # the moved track goes into the same sink

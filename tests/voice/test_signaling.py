@@ -439,6 +439,7 @@ async def test_produce_carries_stereo_dtx_and_fec_and_the_transport_has_no_bwe_a
     assert produce["rtpParameters"]["encodings"] == [{"ssrc": 1234}]
     assert produce["appData"] == {"source": "mic"}
     assert produce["kind"] == "audio"
+    await conn.close()
 
 
 def _closed_receiving(conn):
@@ -466,6 +467,7 @@ async def test_nothing_is_received_until_it_is_requested(server, _plain_models):
     for method in ("createWebRtcTransport", "getProducers", "consume", "resumeConsumer"):
         assert server.count(method) == 0
     assert not conn.receiving
+    await conn.close()
 
 
 async def test_enable_receive_creates_the_recv_transport_and_consumes_everyone(server, _plain_models):
@@ -497,6 +499,7 @@ async def test_enable_receive_creates_the_recv_transport_and_consumes_everyone(s
     await conn.enable_receive()
     await asyncio.gather(conn.enable_receive(), conn.enable_receive())
     assert len(server.requests) == before
+    await conn.close()
 
 
 async def test_concurrent_enable_receive_creates_one_transport(server, _plain_models):
@@ -506,6 +509,7 @@ async def test_concurrent_enable_receive_creates_one_transport(server, _plain_mo
     server.delays["createWebRtcTransport"] = 0.1
     await asyncio.gather(conn.enable_receive(), conn.enable_receive(), conn.enable_receive())
     assert server.count("createWebRtcTransport") == 1
+    await conn.close()
 
 
 async def test_request_receive_in_a_live_session_enables_it(server, _plain_models):
@@ -517,6 +521,7 @@ async def test_request_receive_in_a_live_session_enables_it(server, _plain_model
     conn.request_receive()
     await wait_for(lambda: events.received == ["p1"])
     assert server.count("createWebRtcTransport") == 1
+    await conn.close()
 
 
 async def test_stats_without_a_track():
