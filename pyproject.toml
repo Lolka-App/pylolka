@@ -123,6 +123,7 @@ max-line-length = 120
 [tool.pytest]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["slow: loopback tests of two aiortc peers in one process"]
 
 [tool.tox]
 requires = ["tox>=4"]
