@@ -245,7 +245,9 @@ class FFmpegAudio(AudioSource):
         process = None
         try:
             process = subprocess.Popen(
-                args, creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, **subprocess_kwargs
+                args,
+                creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                **subprocess_kwargs,
             )
         except FileNotFoundError:
             executable = args.partition(" ")[0] if isinstance(args, str) else args[0]

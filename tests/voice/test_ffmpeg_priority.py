@@ -6,8 +6,9 @@ import lolka.player as player_module
 
 
 def _spawn():
-    audio = player_module.FFmpegAudio.__new__(player_module.FFmpegAudio)
-    process = audio._spawn_process([sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL)
+    process = player_module.FFmpegAudio._spawn_process(
+        None, [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL
+    )
     process.wait()
     return process
 
@@ -39,7 +40,11 @@ def test_ffmpeg_priority_relative_and_capped(monkeypatch):
 
 def test_ffmpeg_priority_threads(monkeypatch):
     calls = []
-    _patch(monkeypatch, lambda which, pid, value: calls.append(pid), listdir=lambda path: ["111", "112"])
+    _patch(
+        monkeypatch,
+        lambda which, pid, value: calls.append(pid),
+        listdir=lambda path: ["111", "112"],
+    )
     process = _spawn()
     assert calls == [process.pid, 111, 112]
 
