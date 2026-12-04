@@ -69,11 +69,14 @@ __all__ = (
 )
 
 CREATE_NO_WINDOW: int
+BELOW_NORMAL_PRIORITY_CLASS: int
 
 if sys.platform != "win32":
     CREATE_NO_WINDOW = 0
+    BELOW_NORMAL_PRIORITY_CLASS = 0
 else:
     CREATE_NO_WINDOW = 0x08000000
+    BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 
 
 class AudioSource:
@@ -146,10 +149,23 @@ FFMPEG_NICE = 10
 
 
 def _lower_priority(process: subprocess.Popen) -> None:
+    pid = process.pid
     try:
-        os.setpriority(os.PRIO_PROCESS, process.pid, FFMPEG_NICE)
-    except (OSError, AttributeError):
-        _log.debug("ffmpeg priority not lowered")
+        nice = min(19, os.getpriority(os.PRIO_PROCESS, 0) + FFMPEG_NICE)
+        os.setpriority(os.PRIO_PROCESS, pid, nice)
+    except (OSError, AttributeError) as exc:
+        _log.debug("ffmpeg priority not lowered: %s", exc)
+        return
+    # on Linux nice is per thread: threads ffmpeg already started keep the old value
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return
+    for tid in tids:
+        try:
+            os.setpriority(os.PRIO_PROCESS, int(tid), nice)
+        except (OSError, ValueError):
+            pass
 
 
 class FFmpegAudio(AudioSource):
@@ -229,7 +245,7 @@ class FFmpegAudio(AudioSource):
         process = None
         try:
             process = subprocess.Popen(
-                args, creationflags=CREATE_NO_WINDOW, **subprocess_kwargs
+                args, creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, **subprocess_kwargs
             )
         except FileNotFoundError:
             executable = args.partition(" ")[0] if isinstance(args, str) else args[0]
