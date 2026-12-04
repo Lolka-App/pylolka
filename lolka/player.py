@@ -30,6 +30,7 @@ import asyncio
 import io
 import json
 import logging
+import os
 import re
 import shlex
 import subprocess
@@ -140,6 +141,17 @@ class PCMAudio(AudioSource):
         return ret
 
 
+# ffmpeg runs below the bot's priority: with few cores it must not take time from packet sending
+FFMPEG_NICE = 10
+
+
+def _lower_priority(process: subprocess.Popen) -> None:
+    try:
+        os.setpriority(os.PRIO_PROCESS, process.pid, FFMPEG_NICE)
+    except (OSError, AttributeError):
+        _log.debug("ffmpeg priority not lowered")
+
+
 class FFmpegAudio(AudioSource):
     """Represents an FFmpeg (or AVConv) based AudioSource.
 
@@ -227,6 +239,7 @@ class FFmpegAudio(AudioSource):
                 f"Popen failed: {exc.__class__.__name__}: {exc}"
             ) from exc
         else:
+            _lower_priority(process)
             return process
 
     def _kill_process(self) -> None:
