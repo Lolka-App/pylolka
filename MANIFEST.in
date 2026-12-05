@@ -4,6 +4,7 @@ include requirements.txt
 include lolka/bin/*.dll
 include lolka/py.typed
 include lolka/emojis.json
+recursive-include lolka/voice/_lolka_voice *
 
 prune .github
 prune docs
@@ -17,3 +18,5 @@ exclude .prettierrc
 exclude .readthedocs.yml
 exclude CHANGELOG.md
 exclude FUNDING.yml
+
+global-exclude __pycache__ *.pyc *.pyo

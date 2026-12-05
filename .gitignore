@@ -198,3 +198,8 @@ remote-release.yml
 *.ogg
 *.ps1
 /build/
+
+# the vendored voice core: the manifest of hashes and the binaries (upstream rules hide *.json, *.so and *.pyd)
+!lolka/voice/_lolka_voice/MANIFEST.json
+!lolka/voice/_lolka_voice/_native/**/*.so
+!lolka/voice/_lolka_voice/_native/**/*.pyd
