@@ -51,7 +51,7 @@ def show_version() -> None:
     )
 
     entries.append(f"- aiohttp v{aiohttp.__version__}")
-    for name in ("aiortc", "pymediasoup", "av"):
+    for name in ("av",):
         try:
             entries.append(f"- {name} v{importlib.metadata.version(name)}")
         except importlib.metadata.PackageNotFoundError:

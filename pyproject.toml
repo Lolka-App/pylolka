@@ -53,10 +53,13 @@ packages = [
     "lolka.voice.packets",
     "lolka.voice.receive",
     "lolka.voice.utils",
+    "lolka.voice._lolka_voice",
 ]
 
 [tool.setuptools.package-data]
 lolka = ["emojis.json", "bin/*.dll", "py.typed"]
+# the native voice core: binaries of every platform inside the py3-none-any wheel
+"lolka.voice._lolka_voice" = ["_native/*/*", "MANIFEST.json"]
 
 [tool.setuptools.dynamic]
 version = { attr = "lolka._version.__version__" }
@@ -123,7 +126,7 @@ max-line-length = 120
 [tool.pytest]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["slow: loopback tests of two aiortc peers in one process"]
+markers = ["slow: tests against a real SFU (tests/voice/e2e_sfu.py)"]
 
 [tool.tox]
 requires = ["tox>=4"]

@@ -29,6 +29,7 @@ import asyncio
 import datetime
 import inspect
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, Callable, Literal, overload
 
 from lolka import opus
@@ -75,10 +76,11 @@ class VoiceClient(VoiceProtocol):
     You do not create these, you typically get them from e.g.
     :meth:`VoiceChannel.connect`.
 
-    Voice in lolka works over WebRTC (not Discord UDP/libsodium/DAVE), so no
-    PyNaCl or davey is needed; the WebRTC voice dependencies are installed
-    together with the library. The public interface stays compatible with
-    py-cord's :class:`VoiceClient`, so existing bots keep working after
+    Voice in lolka works over WebRTC (not Discord UDP/libsodium/DAVE) and needs
+    UDP access to the voice servers. No PyNaCl or davey is needed: the media
+    core is a native library that ships inside ``pylolka`` (no extra
+    dependencies, no libopus, no aiortc). The public interface stays compatible
+    with py-cord's :class:`VoiceClient`, so existing bots keep working after
     ``import lolka as discord``.
 
     Audio is sent without extra work wherever possible: Opus based AudioSources
@@ -109,14 +111,17 @@ class VoiceClient(VoiceProtocol):
         The channel we are connected to.
     on_receive_track: Optional[Callable]
         Optional callback ``(track, user_id, producer_id)`` invoked for every
-        incoming audio track consumed from other participants. ``track`` is an
-        :class:`aiortc.MediaStreamTrack`; it can be read independently of
-        :meth:`start_recording`. The track only delivers frames from the moment
-        it was handed over and keeps just the latest frame, so read it
-        (``await track.recv()`` in a loop until ``MediaStreamError``) or call
-        ``track.stop()`` when you are not interested in it. Assigning a callback
-        turns receiving on; participants already in the channel are handed over
-        right away.
+        incoming audio track consumed from other participants (``user_id`` is an
+        :class:`int`). ``track`` is a ``RemoteAudioTrack``; it can be read
+        independently of :meth:`start_recording`. ``await track.recv()`` returns
+        the next 20 ms frame as an ``av.AudioFrame`` (s16, stereo, 48 kHz) until
+        it raises ``lolka.MediaStreamError`` (the participant left);
+        ``track.stop()`` stops receiving it, ``track.on("ended", cb)`` calls
+        ``cb`` when it is over. Every call of the callback gets its own track.
+        The track only delivers frames from the moment it was handed over and
+        keeps up to half a second of them, so read it or call ``track.stop()``
+        when you are not interested in it. Assigning a callback turns receiving
+        on; participants already in the channel are handed over right away.
     recording: :class:`bool`
         Whether a recording is in progress (see :meth:`start_recording`).
     """
@@ -130,15 +135,14 @@ class VoiceClient(VoiceProtocol):
         if missing:
             raise MissingVoiceDependenciesError(missing=missing)
         try:
-            from . import _voice_impl as _ms
+            from . import _lolka_voice as _lv
         except ImportError as exc:
             raise RuntimeError(
-                "voice requires the WebRTC voice dependencies: "
-                'run "pip install -U pylolka" to install them.'
+                f'voice is not available: {exc} (reinstall "pylolka")'
             ) from exc
 
         super().__init__(client, channel)
-        self._ms = _ms
+        self._lv = _lv
         state = client._connection
         self.loop: asyncio.AbstractEventLoop = state.loop
         self._state: ConnectionState = state
@@ -149,7 +153,10 @@ class VoiceClient(VoiceProtocol):
         self._state_ready: asyncio.Event = asyncio.Event()
         self._server_ready: asyncio.Event = asyncio.Event()
 
-        self._conn: Any = None  # _voice_impl.VoiceConnection
+        self._conn: Any = None  # _lolka_voice.VoiceSession
+        # the sender of the room: one for the whole life of the client, it moves to the new session on a migration
+        self._player: Any = None
+        self._broadcast: AudioBroadcast | None = None
         self._connected: bool = False
         self._timeout: float = 30.0
         # migrations to a new voice server run one at a time
@@ -167,6 +174,8 @@ class VoiceClient(VoiceProtocol):
         self._room_changed: bool = False
         self._channel_id: Any = getattr(channel, "id", None)
         self._moved: asyncio.Event = asyncio.Event()
+        # joining a broadcast reads and rolls back ``_broadcast``: one thread at a time
+        self._subscribe_lock = threading.Lock()
         self._kick_grace: float = 5.0
         self._disconnecting: bool = False
         self._left: asyncio.Event = asyncio.Event()
@@ -176,11 +185,10 @@ class VoiceClient(VoiceProtocol):
         # producer_id -> the callback the track was handed to (no double delivery, A -> B replays)
         self._delivered_to: dict[str, Any] = {}
 
-        # producer_id -> (track, user_id, relay, drain task); the relay lets the
-        # drain, recording and on_receive_track read the same incoming track
-        # independently
-        self._remote_tracks: dict[str, tuple[Any, Any, Any, asyncio.Task]] = {}
-        self._record_tasks: dict[str, asyncio.Task] = {}
+        # producer_id -> (the audio source of the session, user_id); the callback gets
+        # ``source.track()`` on every delivery, the recording subscribes to the PCM
+        self._remote_tracks: dict[str, tuple[Any, Any]] = {}
+        self._record_subs: dict[str, Any] = {}
         self._record_errors: list[BaseException] = []
         self._finishing: set[asyncio.Task] = set()
         self._sink: Sink | None = None
@@ -223,9 +231,9 @@ class VoiceClient(VoiceProtocol):
         cb = self._on_receive_track
         if cb is not None:
             # tracks consumed while there was no callback, or while another one was assigned
-            for producer_id, (track, uid, relay, _drain) in list(self._remote_tracks.items()):
+            for producer_id, (source, uid) in list(self._remote_tracks.items()):
                 if self._delivered_to.get(producer_id) != cb:
-                    self._deliver(cb, relay.subscribe(track, buffered=False), uid, producer_id)
+                    self._deliver(cb, source.track(), uid, producer_id)
         conn = self._conn
         if conn is not None:
             conn.request_receive()
@@ -378,22 +386,29 @@ class VoiceClient(VoiceProtocol):
             self._moved.set()
             self._spawn(self._migrate(), name="voice-migrate")
 
-    def _make_conn(
-        self, endpoint: str, token: str, out_track: Any = None
-    ) -> Any:
-        conn = self._ms.VoiceConnection(
+    def _make_conn(self, endpoint: str, token: str) -> Any:
+        if self._player is None:
+            self._player = self._lv.Player()
+        conn = self._lv.VoiceSession(
             endpoint,
             token,
-            on_receive_track=self._handle_track,
-            out_track=out_track,
+            player=self._player,
             receive=self._receive_wanted(),
             on_closed=lambda reason: self._spawn(
                 self._on_conn_closed(conn, reason), name="voice-conn-closed"
             ),
             on_track_ended=self._forget_producer,
+            on_track=self._handle_track,
             request_timeout=self._request_timeout,
         )
         return conn
+
+    def _release_player(self) -> None:
+        """Free the native sender of the room (the sources are already stopped, their ``after`` was called)."""
+        player, self._player = self._player, None
+        self._broadcast = None
+        if player is not None:
+            player.close()
 
     async def _on_conn_closed(self, conn: Any, reason: str) -> None:
         """The voice server dropped our session (kicked / connection lost).
@@ -420,7 +435,7 @@ class VoiceClient(VoiceProtocol):
     async def _migrate(self) -> None:
         """Rebuilds the WebRTC session on the new voice server / room.
 
-        The outgoing track is carried over to the new session, so the current
+        The sender is carried over to the new session, so the current
         playback (source, ``after`` callback, pause) is not interrupted. An
         active recording continues on the tracks of the new session.
         """
@@ -430,18 +445,15 @@ class VoiceClient(VoiceProtocol):
                 endpoint, token = self._endpoint, self._token
                 if old is None or not self._connected or not endpoint or not token:
                     return
-                if old._endpoint == endpoint and old._token == token:
+                if old.endpoint == endpoint and old.token == token:
                     return  # already moved (events arrived in a batch)
 
                 _log.info("voice server changed, migrating to endpoint=%s", endpoint)
-                # detach the track from the old session, or its close() would reset the source
-                out_track = old.out_track
-                conn = self._make_conn(endpoint, token, out_track)
+                # the sender belongs to the client, the old session only detaches its own send track
+                conn = self._make_conn(endpoint, token)
                 # Set the new session right away: play()/stop()/is_playing() keep
-                # working with the same track while it comes up; only then detach
-                # the track from the old one (threads never see a track-less conn).
+                # working with the same sender while it comes up.
                 self._conn = conn
-                old.out_track = None
                 self._drop_remote_tracks()
                 try:
                     await old.close()
@@ -496,37 +508,27 @@ class VoiceClient(VoiceProtocol):
             await self.disconnect(force=True)
             raise
         self._connected = True
-        if conn._endpoint != self._endpoint or (
-            self._room_changed and conn._token != self._token
+        if conn.endpoint != self._endpoint or (
+            self._room_changed and conn.token != self._token
         ):
             # the bot was moved while the session was coming up
             self._room_changed = False
             self._moved.set()
             self._spawn(self._migrate(), name="voice-migrate")
 
-    def _handle_track(self, track: Any, user_id: Any, producer_id: Any) -> None:
-        relay = self._ms.MediaRelay()
+    def _handle_track(self, source: Any, user_id: Any, producer_id: Any) -> None:
         uid = _to_int(user_id)
-        old = self._remote_tracks.pop(producer_id, None)
-        self._delivered_to.pop(producer_id, None)
-        if old is not None:
-            old[3].cancel()
-        # Always read the track: aiortc queues every decoded frame of a received
-        # track without limit, and the relay (unbuffered) keeps only the latest
-        # frame for the other subscribers.
-        drain = self._spawn(
-            self._drain(relay.subscribe(track, buffered=False)),
-            name=f"voice-drain: {producer_id}",
-        )
-        self._remote_tracks[producer_id] = (track, uid, relay, drain)
-        track.on("ended", lambda: self._forget_track(producer_id, track))
+        self._forget_producer(producer_id)
+        # ``source`` is the audio of the participant without any view: nothing is decoded until the callback gets a
+        # view (``source.track()``) or the recording subscribes to the PCM, and every delivery gets its own view
+        self._remote_tracks[producer_id] = (source, uid)
 
         if self.recording:
-            self._start_record_task(producer_id)
+            self._start_record(producer_id)
 
         cb = self._on_receive_track
         if cb is not None:
-            self._deliver(cb, relay.subscribe(track, buffered=False), user_id, producer_id)
+            self._deliver(cb, source.track(), uid, producer_id)
 
     def _deliver(self, cb: Callable[..., Any], track: Any, user_id: Any, producer_id: Any) -> None:
         self._delivered_to[producer_id] = cb
@@ -534,35 +536,20 @@ class VoiceClient(VoiceProtocol):
         if inspect.isawaitable(result):
             self._spawn(result, name=f"voice-on-receive-track: {producer_id}")
 
-    async def _drain(self, proxy: Any) -> None:
-        try:
-            await self._ms.drain_track(proxy)
-        finally:
-            proxy.stop()
-
-    def _forget_track(self, producer_id: str, track: Any) -> None:
-        entry = self._remote_tracks.get(producer_id)
-        if entry is not None and entry[0] is track:
-            self._forget_producer(producer_id)
-
     def _forget_producer(self, producer_id: str) -> None:
-        """The participant's track is gone: stop everything attached to it."""
+        """The participant's track is gone: forget it (the session ends the views that the callbacks hold)."""
         self._delivered_to.pop(producer_id, None)
-        entry = self._remote_tracks.pop(producer_id, None)
-        if entry is not None:
-            entry[3].cancel()
-        task = self._record_tasks.pop(producer_id, None)
-        if task is not None:
-            task.cancel()
+        self._remote_tracks.pop(producer_id, None)
+        sub = self._record_subs.pop(producer_id, None)
+        if sub is not None:
+            sub.close()
 
     def _drop_remote_tracks(self) -> None:
-        for entry in self._remote_tracks.values():
-            entry[3].cancel()
         self._remote_tracks.clear()
         self._delivered_to.clear()
-        for task in list(self._record_tasks.values()):
-            task.cancel()
-        self._record_tasks.clear()
+        for sub in list(self._record_subs.values()):
+            sub.close()
+        self._record_subs.clear()
 
     def wait_until_connected(self, timeout: float | None = 30.0) -> bool:
         return self._connected
@@ -587,6 +574,7 @@ class VoiceClient(VoiceProtocol):
                 await conn.close()
         finally:
             self._drop_remote_tracks()
+            self._release_player()
             left = False
             try:
                 await self.channel.guild.change_voice_state(channel=None)
@@ -642,6 +630,7 @@ class VoiceClient(VoiceProtocol):
             except Exception:
                 pass
         self._drop_remote_tracks()
+        self._release_player()
         try:
             self.cleanup()
         except Exception:
@@ -707,8 +696,7 @@ class VoiceClient(VoiceProtocol):
         Opus based sources (``is_opus()``, e.g. :class:`FFmpegOpusAudio`) are sent
         as is, without decoding or re-encoding; the encoder parameters below do not
         apply to them. PCM based sources are encoded to Opus once, with the
-        parameters below (``signal_type`` is accepted for py-cord API
-        compatibility but is not used by this transport). Errors of the encoder and
+        parameters below. Errors of the encoder and
         of ``source.read()`` are not raised from this method: they arrive in
         ``after(error)``.
 
@@ -743,13 +731,13 @@ class VoiceClient(VoiceProtocol):
         TypeError
             Source is not a :class:`AudioSource` or :class:`AudioBroadcast`, or after is
             not a callable.
+        ValueError
+            An encoder parameter has an unknown value.
         """
         if not self.is_connected():
             raise ClientException("Not connected to voice")
         if isinstance(source, AudioBroadcast):
             return self._subscribe(source, after, wait_finish)
-        if self.is_playing():
-            raise ClientException("Already playing audio")
         if not isinstance(source, AudioSource):
             raise TypeError(
                 f"Source must be an AudioSource, not {source.__class__.__name__}",
@@ -759,15 +747,13 @@ class VoiceClient(VoiceProtocol):
                 f"after must be a callable, not {after.__class__.__name__}",
             )
 
-        conn = self._conn
-        track = conn.out_track if conn else None
-        if track is None:
+        player = self._player
+        if player is None or self._conn is None:
             raise ClientException("Not connected to voice.")
 
         future: asyncio.Future[Exception | None] | None = None
         if wait_finish:
             future = self.loop.create_future()
-            self._player_future = future
 
         # ``_after`` runs in a helper thread, not in the event loop (like in
         # py-cord, where it runs in the player thread): a blocking ``after`` does
@@ -782,22 +768,23 @@ class VoiceClient(VoiceProtocol):
                 if future is not None:
                     self._resolve_future(future, exc)
 
-        try:
-            track.set_source(
-                source,
-                _after,
-                {
-                    "application": application,
-                    "bitrate": bitrate,
-                    "fec": fec,
-                    "expected_packet_loss": expected_packet_loss,
-                    "bandwidth": bandwidth,
-                },
-            )
-        except BaseException:
-            if future is not None and self._player_future is future:
-                self._player_future = None
-            raise
+        started = player.play_if_idle(
+            source,
+            _after,
+            {
+                "application": application,
+                "bitrate": bitrate,
+                "fec": fec,
+                "expected_packet_loss": expected_packet_loss,
+                "bandwidth": bandwidth,
+                "signal_type": signal_type,
+            },
+        )
+        if not started:
+            raise ClientException("Already playing audio")
+        # only after the source has been taken: a refused play() must not touch the future of the current one
+        if future is not None:
+            self._player_future = future
         return future
 
     def _subscribe(
@@ -810,58 +797,67 @@ class VoiceClient(VoiceProtocol):
             raise TypeError(
                 f"after must be a callable, not {after.__class__.__name__}",
             )
-        conn = self._conn
-        track = conn.out_track if conn else None
-        if track is None:
+        player = self._player
+        if player is None or self._conn is None:
             raise ClientException("Not connected to voice.")
-        if track.broadcast is broadcast:
-            box = self._broadcast_future
-            if not wait_finish:
-                return None
-            if box is not None and box[0] is not None and not box[0].done():
-                return box[0]
-            tap = track._tap
-            future: asyncio.Future[Exception | None] = self.loop.create_future()
-            with track._lock:
-                if tap is not None and track._tap is tap and box is not None:
-                    self._player_future = future
+
+        station = broadcast._get_station()
+        # joining reads and rolls back ``_broadcast``, the future box is replaced together with it
+        with self._subscribe_lock:
+            if self.broadcast is broadcast:
+                if not wait_finish:
+                    return None
+                box = self._broadcast_future
+                if box is not None and box[0] is not None and not box[0].done():
+                    return box[0]
+                future = self.loop.create_future()
+                if box is not None:
                     box[0] = future
-                    return future
-            # the channel left the broadcast meanwhile
-            future.set_result(None)
+                self._player_future = future
+                if self.broadcast is not broadcast:
+                    # the channel left the broadcast meanwhile
+                    self._resolve_future(future, None)
+                return future
+
+            future = self.loop.create_future() if wait_finish else None
+            box = [future]
+
+            # runs in a helper thread, like the ``after`` of a single source
+            def _after(exc: Exception | None) -> None:
+                if self.broadcast is not broadcast:
+                    broadcast._forget_client(self)
+                try:
+                    if after is not None:
+                        after(exc)
+                finally:
+                    if box[0] is not None:
+                        self._resolve_future(box[0], exc)
+
+            previous = self._broadcast
+            broadcast._add_client(self)
+            self._broadcast = broadcast
+            if not player.follow_if_idle(station, _after):
+                self._broadcast = previous
+                broadcast._forget_client(self)
+                raise ClientException("Already playing audio")
+            self._broadcast_future = box
+            if future is not None:
+                self._player_future = future
             return future
-        if self.is_playing():
-            raise ClientException("Already playing audio")
-
-        future = self.loop.create_future() if wait_finish else None
-        box = [future]
-        if future is not None:
-            self._player_future = future
-
-        # runs in a helper thread, like the ``after`` of a single source
-        def _after(exc: Exception | None) -> None:
-            try:
-                if after is not None:
-                    after(exc)
-            finally:
-                if box[0] is not None:
-                    self._resolve_future(box[0], exc)
-
-        try:
-            track.subscribe(broadcast._get_station(), self, _after)
-        except BaseException:
-            if future is not None and self._player_future is future:
-                self._player_future = None
-            raise
-        self._broadcast_future = box
-        return future
 
     @property
     def broadcast(self) -> AudioBroadcast | None:
         """The :class:`AudioBroadcast` this client plays, if any."""
-        conn = self._conn
-        track = conn.out_track if conn else None
-        return track.broadcast if track is not None else None
+        player = self._player
+        broadcast = self._broadcast
+        if (
+            player is None
+            or broadcast is None
+            or player.feed is None
+            or player.feed is not broadcast._station
+        ):
+            return None
+        return broadcast
 
     def _resolve_future(
         self, future: asyncio.Future[Any], result: Exception | None
@@ -892,9 +888,8 @@ class VoiceClient(VoiceProtocol):
         For a client that plays an :class:`AudioBroadcast` it means that the broadcast is
         playing and this channel is not paused.
         """
-        conn = self._conn
-        track = conn.out_track if conn else None
-        return track is not None and track.is_playing
+        player = self._player
+        return player is not None and player.is_playing
 
     def is_paused(self) -> bool:
         """Indicates if we're playing audio, but if we're paused.
@@ -902,9 +897,8 @@ class VoiceClient(VoiceProtocol):
         For a client that plays an :class:`AudioBroadcast` it is also ``True`` when the
         broadcast is paused.
         """
-        conn = self._conn
-        track = conn.out_track if conn else None
-        return track is not None and track.is_paused
+        player = self._player
+        return player is not None and player.is_paused
 
     def stop(self) -> None:
         """Stops playing audio, if applicable.
@@ -913,10 +907,9 @@ class VoiceClient(VoiceProtocol):
         :class:`AudioBroadcast` leaves it (only this channel stops, the others go on).
         """
         future, self._player_future = self._player_future, None
-        conn = self._conn
-        track = conn.out_track if conn else None
-        if track is not None:
-            track.stop_source()
+        player = self._player
+        if player is not None:
+            player.stop_source()
         if future is not None:
             self._resolve_future(future, None)
 
@@ -927,10 +920,12 @@ class VoiceClient(VoiceProtocol):
         -------
         :class:`dict`
             ``packets_sent``, ``bytes_sent``, ``underruns``, ``late_ticks``, ``bursts``,
-            ``resyncs``, ``silent_skipped``, ``broadcast`` (whether the client plays an
+            ``resyncs``, ``silent_skipped``, ``drops`` (frames the native queue dropped),
+            ``queued_frames``, ``broadcast`` (whether the client plays an
             :class:`AudioBroadcast`), ``broadcast_skipped`` (frames this channel skipped to
             catch up with the broadcast), ``receiving`` (whether other participants' audio
-            is received) and ``consumers`` (their number). Empty when not connected.
+            is received), ``consumers`` (their number) and ``transport_state`` (the state
+            of the sending WebRTC transport). Empty when not connected.
         """
         conn = self._conn
         return conn.stats() if conn is not None else {}
@@ -942,10 +937,9 @@ class VoiceClient(VoiceProtocol):
         plays an :class:`AudioBroadcast` pauses only this channel; the broadcast goes on
         for the others.
         """
-        conn = self._conn
-        track = conn.out_track if conn else None
-        if track is not None:
-            track.pause()
+        player = self._player
+        if player is not None:
+            player.pause()
 
     def resume(self) -> None:
         """Resumes the audio playing.
@@ -953,10 +947,9 @@ class VoiceClient(VoiceProtocol):
         A channel that plays an :class:`AudioBroadcast` continues from the place the
         broadcast is at now.
         """
-        conn = self._conn
-        track = conn.out_track if conn else None
-        if track is not None:
-            track.resume()
+        player = self._player
+        if player is not None:
+            player.resume()
 
     @property
     def source(self) -> AudioSource | None:
@@ -979,24 +972,22 @@ class VoiceClient(VoiceProtocol):
         ClientException
             The client plays a broadcast (setter).
         """
-        conn = self._conn
-        track = conn.out_track if conn else None
-        return track.source if track is not None else None
+        player = self._player
+        return player.source if player is not None else None
 
     @source.setter
     def source(self, value: AudioSource) -> None:
         if not isinstance(value, AudioSource):
             raise TypeError(f"expected AudioSource, not {value.__class__.__name__}")
 
-        conn = self._conn
-        track = conn.out_track if conn else None
-        if track is not None and track.broadcast is not None:
+        player = self._player
+        if player is not None and self.broadcast is not None:
             raise ClientException(
                 "the client plays a broadcast, change AudioBroadcast.source"
             )
-        if track is None or track.source is None:
+        if player is None or player.source is None:
             raise ValueError("the client is not playing anything")
-        track.replace_source(value)
+        player.replace_source(value)
 
     def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:
         """Not supported: WebRTC voice has no raw packet channel.
@@ -1018,10 +1009,9 @@ class VoiceClient(VoiceProtocol):
         For a client that plays an :class:`AudioBroadcast` it is the time the broadcast has
         played its current source.
         """
-        conn = self._conn
-        track = conn.out_track if conn else None
-        if track is not None and track.source is not None:
-            return datetime.timedelta(milliseconds=track.played_frames * 20)
+        player = self._player
+        if player is not None and player.source is not None:
+            return datetime.timedelta(milliseconds=player.played_frames * 20)
         return datetime.timedelta()
 
     # recording
@@ -1091,47 +1081,40 @@ class VoiceClient(VoiceProtocol):
         self.recording = True
         sink.init(self)
         for producer_id in list(self._remote_tracks):
-            self._start_record_task(producer_id)
+            self._start_record(producer_id)
         self._call_in_loop(self._want_receive)
 
     start_listening = start_recording
 
-    def _start_record_task(self, producer_id: str) -> None:
+    def _start_record(self, producer_id: str) -> None:
+        """Subscribe the sink to the PCM of the participant (only audio that arrives after this point is recorded)."""
         sink = self._sink
-        entry = self._remote_tracks.get(producer_id)
-        if sink is None or entry is None or producer_id in self._record_tasks:
+        conn = self._conn
+        if sink is None or conn is None or producer_id in self._record_subs:
             return
-        track, user_id, relay, _ = entry
-        # unbuffered: only frames that arrive after this point are recorded
-        proxy = relay.subscribe(track, buffered=False)
-        self._record_tasks[producer_id] = self._spawn(
-            self._record(proxy, sink, user_id, producer_id, self._record_errors),
-            name=f"voice-record: {producer_id}",
-        )
+        errors = self._record_errors
+        subscription: list[Any] = []
 
-    async def _record(
-        self,
-        proxy: Any,
-        sink: Sink,
-        user_id: Any,
-        producer_id: str,
-        errors: list[BaseException],
-    ) -> None:
         def write(data: bytes, user: Any) -> None:
-            if self.recording and self._sink is sink:
-                sink.write(data, user)
+            if not (self.recording and self._sink is sink):
+                return
+            try:
+                sink.write(data, _to_int(user))
+            except Exception as exc:
+                _log.exception("error while recording audio of user %s", user)
+                errors.append(exc)
+                # like a failed recording task: this participant is not recorded any more
+                if subscription:
+                    subscription[0].close()
+                    if self._record_subs.get(producer_id) is subscription[0]:
+                        del self._record_subs[producer_id]
 
         try:
-            await self._ms.record_track(proxy, write, user_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            _log.exception("error while recording audio of user %s", user_id)
-            errors.append(exc)
-        finally:
-            proxy.stop()
-            if self._record_tasks.get(producer_id) is asyncio.current_task():
-                del self._record_tasks[producer_id]
+            sub = conn.receiver.subscribe_pcm(producer_id, write)
+        except KeyError:
+            return  # the participant's track is already gone
+        subscription.append(sub)
+        self._record_subs[producer_id] = sub
 
     def stop_recording(self) -> None:
         """Stops the recording of the provided ``sink``.
@@ -1185,13 +1168,13 @@ class VoiceClient(VoiceProtocol):
             sink,
             *self._recording_after,
             self._record_errors,
-            list(self._record_tasks.values()),
+            list(self._record_subs.values()),
         )
         self.recording = False
         self._sink = None
         self._recording_after = (None, ())
         self._record_errors = []
-        self._record_tasks.clear()
+        self._record_subs.clear()
         return state
 
     async def _finish_recording(self, state: Any = None) -> None:
@@ -1199,11 +1182,9 @@ class VoiceClient(VoiceProtocol):
             state = self._take_recording()
             if state is None:
                 return
-        sink, callback, args, errors, tasks = state
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        sink, callback, args, errors, subscriptions = state
+        for subscription in subscriptions:
+            subscription.close()
 
         try:
             await self.loop.run_in_executor(None, sink.cleanup)

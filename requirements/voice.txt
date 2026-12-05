@@ -1,2 +1,2 @@
-# Voice (WebRTC) is part of the base requirements.
+# Voice works out of the box: the native core ships inside the package, av is a base requirement.
 # This extra is kept empty for compatibility with `pip install pylolka[voice]`.

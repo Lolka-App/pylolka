@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from .voice import VoiceClient
-    from .voice._voice_broadcast import Station
+    from .voice._lolka_voice import FeedPlayer
 
 
 AT = TypeVar("AT", bound="AudioSource")
@@ -1042,8 +1042,8 @@ class AudioBroadcast:
     skips ahead, the others are not affected. When a track ends, the channels stay subscribed:
     the next :meth:`play` goes to all of them.
 
-    A broadcast lives inside one process and one event loop: it belongs to the loop of the first
-    :class:`VoiceClient` that plays it. Volume and encoder settings are shared by all channels.
+    A broadcast lives inside one process; its channels may belong to different event loops. Volume
+    and encoder settings are shared by all channels.
 
     Parameters
     -----------
@@ -1075,23 +1075,35 @@ class AudioBroadcast:
                 f"no_subscriber must be 'pause' or 'play', not {no_subscriber!r}"
             )
         self._no_subscriber: str = no_subscriber
-        self._station: Station | None = None
+        self._station: FeedPlayer | None = None
         self._station_lock = threading.Lock()
+        self._clients: list[VoiceClient] = []
         if source is not None:
             self.play(source, after=after)
 
-    def _get_station(self) -> Station:
+    def _get_station(self) -> FeedPlayer:
         with self._station_lock:
             if self._station is None:
                 try:
-                    from .voice import _voice_broadcast
+                    from .voice._lolka_voice import FeedPlayer
                 except ImportError as exc:
                     raise RuntimeError(
-                        "voice requires the WebRTC voice dependencies: "
-                        'run "pip install -U pylolka" to install them.'
+                        f'voice is not available: {exc} (reinstall "pylolka")'
                     ) from exc
-                self._station = _voice_broadcast.Station(self, self._no_subscriber)
+                self._station = FeedPlayer(self._no_subscriber)
             return self._station
+
+    def _add_client(self, client: VoiceClient) -> None:
+        with self._station_lock:
+            if client not in self._clients:
+                self._clients.append(client)
+
+    def _forget_client(self, client: VoiceClient) -> None:
+        with self._station_lock:
+            try:
+                self._clients.remove(client)
+            except ValueError:
+                pass
 
     @property
     def no_subscriber(self) -> str:
@@ -1115,8 +1127,7 @@ class AudioBroadcast:
         It works like :meth:`VoiceClient.play`: ``after`` is called once, after the source has been
         exhausted, stopped or an error occurred, in a separate thread, *after* ``source.cleanup()``.
         It may call :meth:`play` again to start the next track. The encoder parameters apply to
-        PCM based sources, which are encoded to Opus once for all channels (``signal_type`` is accepted
-        for compatibility and not used).
+        PCM based sources, which are encoded to Opus once for all channels.
 
         Parameters
         -----------
@@ -1145,7 +1156,8 @@ class AudioBroadcast:
             elif exc is not None:
                 _log.error("Error while playing audio", exc_info=exc)
 
-        self._get_station().play(
+        station = self._get_station()
+        started = station.play_if_idle(
             source,
             _after,
             {
@@ -1154,8 +1166,11 @@ class AudioBroadcast:
                 "fec": fec,
                 "expected_packet_loss": expected_packet_loss,
                 "bandwidth": bandwidth,
+                "signal_type": signal_type,
             },
         )
+        if not started:
+            raise ClientException("Already playing audio")
 
     def stop(self) -> None:
         """Stops the current source in all channels. Its ``after`` callback is called.
@@ -1164,7 +1179,7 @@ class AudioBroadcast:
         """
         station = self._station
         if station is not None:
-            station.stop()
+            station.stop_source()
 
     def pause(self) -> None:
         """Pauses the broadcast in all channels at once. Use :meth:`VoiceClient.pause` to pause one channel."""
@@ -1184,12 +1199,12 @@ class AudioBroadcast:
         A broadcast that waits for the first listener (``no_subscriber='pause'``) still counts as playing.
         """
         station = self._station
-        return station is not None and station.is_playing()
+        return station is not None and station.is_playing
 
     def is_paused(self) -> bool:
         """Indicates if the broadcast has a source, but it is paused with :meth:`pause`."""
         station = self._station
-        return station is not None and station.is_paused()
+        return station is not None and station.is_paused
 
     @property
     def source(self) -> AudioSource | None:
@@ -1215,8 +1230,11 @@ class AudioBroadcast:
     @property
     def voice_clients(self) -> list[VoiceClient]:
         """List[:class:`VoiceClient`]: The voice clients (channels) subscribed to the broadcast."""
-        station = self._station
-        return station.voice_clients if station is not None else []
+        with self._station_lock:
+            self._clients = [
+                client for client in self._clients if client.broadcast is self
+            ]
+            return list(self._clients)
 
     def stats(self) -> dict:
         """Counters of the broadcast.
@@ -1239,4 +1257,13 @@ class AudioBroadcast:
                 "resyncs": 0,
                 "queued_frames": 0,
             }
-        return station.stats()
+        data = station.stats()
+        return {
+            "status": data["status"],
+            "subscribers": data["subscribers"],
+            "active_subscribers": data["playable"],
+            "frames_published": data["frames_published"],
+            "underruns": data["underruns"],
+            "resyncs": data["resyncs"],
+            "queued_frames": data["queued_frames"],
+        }

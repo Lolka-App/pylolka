@@ -1688,7 +1688,7 @@ voice_dependency_warning_emitted = False
 def get_missing_voice_dependencies() -> tuple[str, ...]:
     """Returns the names of the packages required for voice that are not installed."""
     missing: list[str] = []
-    for package in ("aiortc", "pymediasoup"):
+    for package in ("av",):
         try:
             found = importlib.util.find_spec(package) is not None
         except (ImportError, ValueError):
