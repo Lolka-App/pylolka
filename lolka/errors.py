@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 __all__ = (
     "DiscordException",
     "ClientException",
+    "FFmpegProcessError",
     "NoMoreItems",
     "GatewayNotFound",
     "ValidationError",
@@ -80,6 +81,10 @@ class ClientException(DiscordException):
 
     These are usually for exceptions that happened due to user input.
     """
+
+
+class FFmpegProcessError(ClientException):
+    """Exception that's raised when an FFmpeg process fails."""
 
 
 class NoMoreItems(DiscordException):

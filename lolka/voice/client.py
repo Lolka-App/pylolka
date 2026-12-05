@@ -156,7 +156,9 @@ class VoiceClient(VoiceProtocol):
         self._migrate_lock: asyncio.Lock = asyncio.Lock()
         self._player_future: asyncio.Future[Exception | None] | None = None
         # one-item box with the wait_finish future of the current broadcast subscription
-        self._broadcast_future: list[asyncio.Future[Exception | None] | None] | None = None
+        self._broadcast_future: list[asyncio.Future[Exception | None] | None] | None = (
+            None
+        )
         self._tasks: set[asyncio.Task] = set()
         self._request_timeout: float = 15.0
         # The backend moves the bot between rooms by kicking it from the old SFU
@@ -818,10 +820,15 @@ class VoiceClient(VoiceProtocol):
                 return None
             if box is not None and box[0] is not None and not box[0].done():
                 return box[0]
+            tap = track._tap
             future: asyncio.Future[Exception | None] = self.loop.create_future()
-            self._player_future = future
-            if box is not None:
-                box[0] = future
+            with track._lock:
+                if tap is not None and track._tap is tap and box is not None:
+                    self._player_future = future
+                    box[0] = future
+                    return future
+            # the channel left the broadcast meanwhile
+            future.set_result(None)
             return future
         if self.is_playing():
             raise ClientException("Already playing audio")
@@ -1006,7 +1013,11 @@ class VoiceClient(VoiceProtocol):
         )
 
     def elapsed(self) -> datetime.timedelta:
-        """Returns the elapsed time of the playing audio."""
+        """Returns the elapsed time of the playing audio.
+
+        For a client that plays an :class:`AudioBroadcast` it is the time the broadcast has
+        played its current source.
+        """
         conn = self._conn
         track = conn.out_track if conn else None
         if track is not None and track.source is not None:

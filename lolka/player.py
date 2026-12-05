@@ -42,7 +42,7 @@ from math import floor
 from typing import IO, TYPE_CHECKING, Any, Callable, Generic, TypeVar
 
 from .enums import SpeakingState
-from .errors import ClientException
+from .errors import ClientException, FFmpegProcessError
 from .oggparse import OggStream
 from .opus import OPUS_SILENCE
 from .opus import Encoder as OpusEncoder
@@ -225,6 +225,8 @@ class FFmpegAudio(AudioSource):
         self._stderr: IO[bytes] | None = None
         self._pipe_writer_thread: threading.Thread | None = None
         self._pipe_reader_thread: threading.Thread | None = None
+        self._current_error: Exception | None = None
+        self._stopped: bool = False
 
         if piping_stdin:
             n = f"popen-stdin-writer:pid-{self._process.pid}"
@@ -262,7 +264,35 @@ class FFmpegAudio(AudioSource):
             _lower_priority(process)
             return process
 
+    def _check_process_returncode(self) -> None:
+        """Set _current_error if FFmpeg exited with a non-zero code."""
+        if self._process is MISSING:
+            return
+
+        ret = self._process.poll()
+        if ret is None:
+            return  # still running
+
+        if self._stopped:
+            return  # intentionally stopped
+
+        if ret != 0 and self._current_error is None:
+            stderr_text = None
+            if self._stderr:
+                try:
+                    stderr_text = self._stderr.read(8192).decode(errors="ignore")
+                except Exception:
+                    stderr_text = "<failed to read stderr>"
+
+            stderr_info = stderr_text if stderr_text else "<no stderr>"
+            self._current_error = FFmpegProcessError(
+                f"FFmpeg exited with code {ret}. Stderr: {stderr_info}"
+            )
+
     def _kill_process(self) -> None:
+        # check if FFmpeg process failed
+        self._check_process_returncode()
+
         # this function gets called in __del__ so instance attributes might not even exist
         proc = getattr(self, "_process", MISSING)
         if proc is MISSING:
@@ -338,6 +368,7 @@ class FFmpegAudio(AudioSource):
                 return
 
     def cleanup(self) -> None:
+        self._stopped = True
         self._kill_process()
         self._process = self._stdout = self._stdin = self._stderr = MISSING
 
@@ -429,6 +460,8 @@ class FFmpegPCMAudio(FFmpegAudio):
     def read(self) -> bytes:
         ret = self._stdout.read(OpusEncoder.FRAME_SIZE)
         if len(ret) != OpusEncoder.FRAME_SIZE:
+            # Check for FFmpeg process failure when read returns incomplete data
+            self._check_process_returncode()
             return b""
         return ret
 
@@ -768,7 +801,11 @@ class FFmpegOpusAudio(FFmpegAudio):
         return codec, bitrate
 
     def read(self) -> bytes:
-        return next(self._packet_iter, b"")
+        data = next(self._packet_iter, b"")
+        if not data:
+            # Check for FFmpeg process failure when read returns empty
+            self._check_process_returncode()
+        return data
 
     def is_opus(self) -> bool:
         return True
@@ -1034,7 +1071,9 @@ class AudioBroadcast:
         no_subscriber: str = "pause",
     ) -> None:
         if no_subscriber not in ("pause", "play"):
-            raise ValueError(f"no_subscriber must be 'pause' or 'play', not {no_subscriber!r}")
+            raise ValueError(
+                f"no_subscriber must be 'pause' or 'play', not {no_subscriber!r}"
+            )
         self._no_subscriber: str = no_subscriber
         self._station: Station | None = None
         self._station_lock = threading.Lock()
@@ -1094,7 +1133,9 @@ class AudioBroadcast:
             Source is not a :class:`AudioSource` or after is not a callable.
         """
         if not isinstance(source, AudioSource):
-            raise TypeError(f"source must be an AudioSource not {source.__class__.__name__}")
+            raise TypeError(
+                f"source must be an AudioSource not {source.__class__.__name__}"
+            )
         if after is not None and not callable(after):
             raise TypeError(f"after must be a callable not {after.__class__.__name__}")
 

@@ -50,3 +50,59 @@ def test_audio_player_resume_preserves_played_frames():
     assert player._played_frames_offset == 75
     assert player.loops == 0
     assert player.played_frames() == 75
+
+
+class _DeadProcess:
+    pid = 4242
+    returncode = -9
+
+    def poll(self):
+        return -9
+
+    def kill(self):
+        pass
+
+    def communicate(self):
+        return b"", b""
+
+
+def _fake_ffmpeg_source(cls, **attrs):
+    # a source without a real ffmpeg: __init__ would start the process
+    import io
+
+    from lolka.utils import MISSING
+
+    source = object.__new__(cls)
+    source._process = _DeadProcess()
+    source._stdout = io.BytesIO(b"")
+    source._stdin = source._stderr = None
+    source._current_error = None
+    source._stopped = False
+    for name, value in attrs.items():
+        setattr(source, name, value)
+    assert source._process is not MISSING
+    return source
+
+
+def test_dead_ffmpeg_gives_an_error_on_empty_read_of_opus_and_pcm_sources():
+    from lolka.errors import FFmpegProcessError
+    from lolka.player import FFmpegOpusAudio, FFmpegPCMAudio
+
+    opus = _fake_ffmpeg_source(FFmpegOpusAudio, _packet_iter=iter(()))
+    assert opus.read() == b""
+    assert isinstance(opus._current_error, FFmpegProcessError)
+    assert "-9" in str(opus._current_error)
+    pcm = _fake_ffmpeg_source(FFmpegPCMAudio)
+    assert pcm.read() == b""
+    assert isinstance(pcm._current_error, FFmpegProcessError)
+
+
+def test_intentional_stop_of_ffmpeg_is_not_an_error():
+    from lolka.player import FFmpegPCMAudio
+
+    pcm = _fake_ffmpeg_source(FFmpegPCMAudio, _stopped=True)
+    assert pcm.read() == b""
+    assert pcm._current_error is None
+    pcm = _fake_ffmpeg_source(FFmpegPCMAudio)
+    pcm.cleanup()
+    assert pcm._stopped
