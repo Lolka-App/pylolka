@@ -373,3 +373,25 @@ async def test_same_bound_method_assigned_twice_does_not_replay():
     vc.on_receive_track = cog.on_track
     vc.on_receive_track = cog.on_track  # a new bound-method object each time
     assert cog.got == ["p1"]
+
+
+async def test_token_change_alone_during_the_first_connect_keeps_the_session(monkeypatch):
+    vc, _ = make_vc()
+    vc._conn = None
+    vc._connected = False
+    vc._state_ready.clear()
+    vc._channel_id = 1
+
+    async def start_with_new_token(self):
+        self.started = True
+        self.attach()
+        await vc.on_voice_state_update(vsu(1, vc.channel))
+        await vc.on_voice_server_update(vserveru("t-reissued", "ep1"))
+
+    monkeypatch.setattr(FakeSession, "start", start_with_new_token)
+    await vc.on_voice_state_update(vsu(1, vc.channel))
+    await vc.on_voice_server_update(vserveru("t1", "ep1"))
+    await vc.connect(reconnect=True, timeout=1.0)
+    first = vc._conn
+    await asyncio.sleep(0.2)
+    assert vc._conn is first and not first.closed and len(FakeSession.instances) == 2

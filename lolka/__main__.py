@@ -56,6 +56,12 @@ def show_version() -> None:
             entries.append(f"- {name} v{importlib.metadata.version(name)}")
         except importlib.metadata.PackageNotFoundError:
             entries.append(f"- {name} (not installed)")
+    try:
+        from lolka.voice import _lolka_voice as lv
+
+        entries.append(f"- voice core v{lv.__version__} ({lv._loader.platform_key()})")
+    except ImportError as exc:
+        entries.append(f"- voice core: not available ({exc})")
     uname = platform.uname()
     entries.append("- system info: {0.system} {0.release} {0.version}".format(uname))
     print("\n".join(entries))

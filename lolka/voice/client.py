@@ -768,18 +768,23 @@ class VoiceClient(VoiceProtocol):
                 if future is not None:
                     self._resolve_future(future, exc)
 
-        started = player.play_if_idle(
-            source,
-            _after,
-            {
-                "application": application,
-                "bitrate": bitrate,
-                "fec": fec,
-                "expected_packet_loss": expected_packet_loss,
-                "bandwidth": bandwidth,
-                "signal_type": signal_type,
-            },
-        )
+        try:
+            started = player.play_if_idle(
+                source,
+                _after,
+                {
+                    "application": application,
+                    "bitrate": bitrate,
+                    "fec": fec,
+                    "expected_packet_loss": expected_packet_loss,
+                    "bandwidth": bandwidth,
+                    "signal_type": signal_type,
+                },
+            )
+        except RuntimeError as exc:
+            if not player._closed:
+                raise
+            raise ClientException("Not connected to voice.") from exc
         if not started:
             raise ClientException("Already playing audio")
         # only after the source has been taken: a refused play() must not touch the future of the current one
@@ -824,8 +829,11 @@ class VoiceClient(VoiceProtocol):
 
             # runs in a helper thread, like the ``after`` of a single source
             def _after(exc: Exception | None) -> None:
-                if self.broadcast is not broadcast:
-                    broadcast._forget_client(self)
+                # atomic with the subscription of this client (a new play(broadcast) may be in the middle of it);
+                # the user's callback and the future are resolved outside the lock
+                with self._subscribe_lock:
+                    if self.broadcast is not broadcast:
+                        broadcast._forget_client(self)
                 try:
                     if after is not None:
                         after(exc)
@@ -836,7 +844,15 @@ class VoiceClient(VoiceProtocol):
             previous = self._broadcast
             broadcast._add_client(self)
             self._broadcast = broadcast
-            if not player.follow_if_idle(station, _after):
+            try:
+                followed = player.follow_if_idle(station, _after)
+            except RuntimeError as exc:
+                self._broadcast = previous
+                broadcast._forget_client(self)
+                if not player._closed:
+                    raise
+                raise ClientException("Not connected to voice.") from exc
+            if not followed:
                 self._broadcast = previous
                 broadcast._forget_client(self)
                 raise ClientException("Already playing audio")

@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import asyncio
 import io
+import threading
 import wave
 
 import pytest
 
 from lolka.errors import ClientException
 from lolka.sinks import Sink, WaveSink
+from lolka.voice._lolka_voice import _core
 
 from .fakes import FakeSession, join, make_vc, vserveru, wait_for
 
@@ -263,3 +265,109 @@ async def test_real_session_has_the_receiver_api_the_recording_uses():
         assert callable(lv.PcmSubscription.close)
     finally:
         vc._release_player()
+
+
+async def test_failing_sink_is_called_once_and_its_decoding_is_switched_off():
+    calls = []
+
+    class Broken(Sink):
+        def write(self, data, user):
+            calls.append(user)
+            raise ValueError("disk is full")
+
+    vc, _ = make_vc()
+    vc.start_recording(Broken(), lambda err: None)
+    audio = join(vc, 5, "p1")
+    feed(audio, 5)
+    assert calls == [5]
+    assert audio.mode == _core.MODE_NONE and not audio._subs
+    vc.stop_recording()
+    await wait_for(lambda: not vc._finishing)
+
+
+async def test_stop_recording_closes_the_subscriptions_and_drops_late_batches():
+    vc, _ = make_vc()
+    done = []
+    sink = WaveSink()
+    vc.start_recording(sink, done.append)
+    audio = join(vc, 5, "p1")
+    assert audio.mode == _core.MODE_PCM
+    feed(audio, 2)
+    vc.stop_recording()
+    feed(audio, 3)  # between stop_recording() and the finalization
+    await wait_for(lambda: done)
+    assert audio.mode == _core.MODE_NONE and not audio._subs
+    assert sink.audio_data[5].file.getbuffer().nbytes == WAV_HEADER + 2 * len(PCM)
+
+
+async def test_stop_recording_from_another_thread_closes_the_subscriptions():
+    vc, _ = make_vc()
+    done = []
+    vc.start_recording(WaveSink(), done.append)
+    audio = join(vc, 5, "p1")
+    await asyncio.get_running_loop().run_in_executor(None, vc.stop_recording)
+    await wait_for(lambda: done)
+    assert done == [None]
+    assert audio.mode == _core.MODE_NONE and not audio._subs
+
+
+async def test_recording_callback_error_contract_gets_sink_cleanup_error():
+    class BadSink(WaveSink):
+        def cleanup(self):
+            raise ValueError("boom")
+
+    vc, _ = make_vc()
+    got = []
+    vc.start_recording(BadSink(), got.append)
+    vc.stop_recording()
+    await wait_for(lambda: got)
+    assert len(got) == 1 and isinstance(got[0], ValueError)
+
+
+async def test_recording_callback_legacy_contract_with_coroutine_function():
+    vc, _ = make_vc()
+    got = []
+
+    async def callback(sink, *args):
+        got.append((sink, args))
+
+    sink = WaveSink()
+    vc.start_recording(sink, callback)
+    vc.stop_recording()
+    await wait_for(lambda: got)
+    assert got == [(sink, ())]
+
+
+async def test_sink_cleanup_runs_off_the_event_loop_thread():
+    seen = []
+
+    class ThreadSink(WaveSink):
+        def cleanup(self):
+            seen.append(threading.get_ident())
+            super().cleanup()
+
+    vc, _ = make_vc()
+    vc.start_recording(ThreadSink())
+    vc.stop_recording()
+    await wait_for(lambda: seen)
+    assert seen[0] != threading.get_ident()
+
+
+async def test_view_is_readable_while_recording_and_decoding_lasts_while_the_view_lives():
+    vc, _ = make_vc()
+    views = []
+    vc.on_receive_track = lambda track, uid, pid: views.append(track)
+    audio = join(vc, 7, "p")
+    sink = WaveSink()
+    vc.start_recording(sink, lambda err: None)
+    feed(audio, 3)
+    frames = []
+    for _ in range(3):
+        frames.append(await asyncio.wait_for(views[0].recv(), 1))
+    assert audio.mode == _core.MODE_PCM
+    vc.stop_recording()
+    await wait_for(lambda: sink.finished)
+    assert audio.mode == _core.MODE_PCM  # the view of the callback is still alive
+    views[0].stop()
+    assert audio.mode == _core.MODE_NONE
+    assert sink.audio_data[7].file.getbuffer().nbytes == WAV_HEADER + 3 * len(PCM)

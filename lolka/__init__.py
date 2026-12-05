@@ -87,6 +87,7 @@ if TYPE_CHECKING:
 
     from lolka.voice import VoiceClient as VoiceClientC
     from lolka.voice import VoiceProtocol as VoiceProtocolC
+    from lolka.voice._lolka_voice.errors import MediaStreamError as MediaStreamError
 
     C = TypeVar("C", bound=Client)
 
