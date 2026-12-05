@@ -286,3 +286,56 @@ def test_frame_queue_close_and_stop_wake_the_writer():
     t1.join(2)
     assert not t1.is_alive()
     assert results == [False, False]
+
+
+def test_frame_ring_and_tap_semantics():
+    ring = vm.FrameRing()
+    tap = vm.RingTap(ring)
+    assert tap.take() is None and not tap.pending
+    frames = [vm.OpusFrame(bytes([i % 256]) * 5, 960, -30, False, i * 960) for i in range(300)]
+    assert ring.get(0) is None
+    for frame in frames[:5]:
+        ring.publish(frame)
+    assert tap.pending
+    assert [tap.take() for _ in range(5)] == frames[:5]
+    assert tap.take() is None and tap.skipped == 0
+    # the ring keeps the last RING_FRAMES: older indexes are gone, unpublished ones are not there yet
+    for frame in frames[5:200]:
+        ring.publish(frame)
+    assert ring.head == 200
+    assert ring.get(200 - vm.RING_FRAMES - 1) is None
+    assert ring.get(200 - vm.RING_FRAMES) is frames[200 - vm.RING_FRAMES]
+    assert ring.get(199) is frames[199]
+    assert ring.get(200) is None and ring.get(-1) is None
+    # a lag of TAP_MAX_LAG frames or more jumps to the newest frame and counts the skipped ones
+    assert tap.take() is frames[199]
+    assert tap.skipped == 194
+    assert tap.take() is None
+    # a shorter lag is caught up frame by frame
+    for frame in frames[200 : 200 + vm.TAP_MAX_LAG]:
+        ring.publish(frame)
+    assert [tap.take() for _ in range(vm.TAP_MAX_LAG)] == frames[200 : 200 + vm.TAP_MAX_LAG]
+    assert tap.skipped == 194
+    # seek_head drops everything published so far
+    ring.publish(frames[250])
+    assert tap.pending
+    tap.seek_head()
+    assert not tap.pending and tap.take() is None
+    ring.publish(frames[251])
+    assert tap.take() is frames[251]
+
+
+def test_tap_lag_is_measured_in_time_not_in_frames():
+    ring = vm.FrameRing()
+    tap = vm.RingTap(ring)
+    # 41 frames of 5 ms: the newest is 200 ms ahead of the first, as ten 20 ms frames
+    for i in range(41):
+        ring.publish(vm.OpusFrame(bytes([i]) * 5, 240, -30, False, i * 240))
+    assert tap.take().payload == bytes([40]) * 5
+    assert tap.skipped == 40
+    # 39 frames of 5 ms (190 ms) are caught up one by one
+    tap.seek_head()
+    for i in range(41, 80):
+        ring.publish(vm.OpusFrame(bytes([i]) * 5, 240, -30, False, i * 240))
+    assert [tap.take().payload[0] for _ in range(39)] == list(range(41, 80))
+    assert tap.skipped == 40

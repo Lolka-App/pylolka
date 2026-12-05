@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, overload
 
 from lolka import opus
 from lolka.errors import ClientException, MissingVoiceDependenciesError
-from lolka.player import AudioSource
+from lolka.player import AudioBroadcast, AudioSource
 from lolka.sinks.core import Sink
 from lolka.sinks.errors import RecordingException
 from lolka.utils import MISSING
@@ -87,6 +87,10 @@ class VoiceClient(VoiceProtocol):
     (:class:`FFmpegPCMAudio`) are encoded to Opus exactly once with the parameters
     given to :meth:`play`. The libopus library is not required. Nothing is sent
     while nothing is playing, while paused and during digital silence.
+
+    To play one track in many channels, give an :class:`AudioBroadcast` to :meth:`play`:
+    the source is then read and encoded once for all the channels that play it, see
+    :attr:`broadcast`.
 
     Receiving other participants' audio is off until it is asked for: assigning
     :attr:`on_receive_track` or calling :meth:`start_recording` turns it on (it
@@ -151,6 +155,8 @@ class VoiceClient(VoiceProtocol):
         # migrations to a new voice server run one at a time
         self._migrate_lock: asyncio.Lock = asyncio.Lock()
         self._player_future: asyncio.Future[Exception | None] | None = None
+        # one-item box with the wait_finish future of the current broadcast subscription
+        self._broadcast_future: list[asyncio.Future[Exception | None] | None] | None = None
         self._tasks: set[asyncio.Task] = set()
         self._request_timeout: float = 15.0
         # The backend moves the bot between rooms by kicking it from the old SFU
@@ -648,7 +654,7 @@ class VoiceClient(VoiceProtocol):
     @overload
     def play(
         self,
-        source: AudioSource,
+        source: AudioSource | AudioBroadcast,
         *,
         after: AfterCallback | None = ...,
         application: APPLICATION_CTL = ...,
@@ -663,7 +669,7 @@ class VoiceClient(VoiceProtocol):
     @overload
     def play(
         self,
-        source: AudioSource,
+        source: AudioSource | AudioBroadcast,
         *,
         after: AfterCallback | None = ...,
         application: APPLICATION_CTL = ...,
@@ -677,7 +683,7 @@ class VoiceClient(VoiceProtocol):
 
     def play(
         self,
-        source: AudioSource,
+        source: AudioSource | AudioBroadcast,
         *,
         after: AfterCallback | None = None,
         application: APPLICATION_CTL = "audio",
@@ -688,7 +694,7 @@ class VoiceClient(VoiceProtocol):
         signal_type: SIGNAL_CTL = "auto",
         wait_finish: bool = False,
     ) -> None | asyncio.Future[Exception | None]:
-        """Plays an :class:`AudioSource`.
+        """Plays an :class:`AudioSource` or an :class:`AudioBroadcast`.
 
         The finalizer, ``after`` is called after the source has been exhausted,
         stopped or an error occurred. It runs in a separate thread, *after*
@@ -704,9 +710,19 @@ class VoiceClient(VoiceProtocol):
         of ``source.read()`` are not raised from this method: they arrive in
         ``after(error)``.
 
+        With an :class:`AudioBroadcast` the channel starts playing the broadcast from the
+        place it is at right now (the encoder parameters are ignored: they are set in
+        :meth:`AudioBroadcast.play`). ``after`` is called once, when the channel leaves the
+        broadcast: :meth:`stop`, :meth:`disconnect`, being kicked, or :meth:`play` of
+        something else. The end of a track of the broadcast does not call it, the channel
+        stays subscribed. With ``wait_finish=True`` the future is resolved when the channel
+        leaves the broadcast. Calling :meth:`play` with the broadcast the channel already
+        plays does nothing (it returns the future of the current subscription for
+        ``wait_finish=True``).
+
         Parameters
         ----------
-        source: :class:`AudioSource`
+        source: Union[:class:`AudioSource`, :class:`AudioBroadcast`]
             The audio source we're reading from.
         after: Callable[[Optional[:class:`Exception`]], Any]
             The finalizer that is called after the stream is exhausted.
@@ -723,10 +739,13 @@ class VoiceClient(VoiceProtocol):
         ClientException
             Already playing audio, or not connected to voice.
         TypeError
-            Source is not a :class:`AudioSource`, or after is not a callable.
+            Source is not a :class:`AudioSource` or :class:`AudioBroadcast`, or after is
+            not a callable.
         """
         if not self.is_connected():
             raise ClientException("Not connected to voice")
+        if isinstance(source, AudioBroadcast):
+            return self._subscribe(source, after, wait_finish)
         if self.is_playing():
             raise ClientException("Already playing audio")
         if not isinstance(source, AudioSource):
@@ -779,6 +798,64 @@ class VoiceClient(VoiceProtocol):
             raise
         return future
 
+    def _subscribe(
+        self,
+        broadcast: AudioBroadcast,
+        after: AfterCallback | None,
+        wait_finish: bool,
+    ) -> asyncio.Future[Exception | None] | None:
+        if after is not None and not callable(after):
+            raise TypeError(
+                f"after must be a callable, not {after.__class__.__name__}",
+            )
+        conn = self._conn
+        track = conn.out_track if conn else None
+        if track is None:
+            raise ClientException("Not connected to voice.")
+        if track.broadcast is broadcast:
+            box = self._broadcast_future
+            if not wait_finish:
+                return None
+            if box is not None and box[0] is not None and not box[0].done():
+                return box[0]
+            future: asyncio.Future[Exception | None] = self.loop.create_future()
+            self._player_future = future
+            if box is not None:
+                box[0] = future
+            return future
+        if self.is_playing():
+            raise ClientException("Already playing audio")
+
+        future = self.loop.create_future() if wait_finish else None
+        box = [future]
+        if future is not None:
+            self._player_future = future
+
+        # runs in a helper thread, like the ``after`` of a single source
+        def _after(exc: Exception | None) -> None:
+            try:
+                if after is not None:
+                    after(exc)
+            finally:
+                if box[0] is not None:
+                    self._resolve_future(box[0], exc)
+
+        try:
+            track.subscribe(broadcast._get_station(), self, _after)
+        except BaseException:
+            if future is not None and self._player_future is future:
+                self._player_future = None
+            raise
+        self._broadcast_future = box
+        return future
+
+    @property
+    def broadcast(self) -> AudioBroadcast | None:
+        """The :class:`AudioBroadcast` this client plays, if any."""
+        conn = self._conn
+        track = conn.out_track if conn else None
+        return track.broadcast if track is not None else None
+
     def _resolve_future(
         self, future: asyncio.Future[Any], result: Exception | None
     ) -> None:
@@ -803,13 +880,21 @@ class VoiceClient(VoiceProtocol):
             pass  # the loop is closed
 
     def is_playing(self) -> bool:
-        """Indicates if we're playing audio."""
+        """Indicates if we're playing audio.
+
+        For a client that plays an :class:`AudioBroadcast` it means that the broadcast is
+        playing and this channel is not paused.
+        """
         conn = self._conn
         track = conn.out_track if conn else None
         return track is not None and track.is_playing
 
     def is_paused(self) -> bool:
-        """Indicates if we're playing audio, but if we're paused."""
+        """Indicates if we're playing audio, but if we're paused.
+
+        For a client that plays an :class:`AudioBroadcast` it is also ``True`` when the
+        broadcast is paused.
+        """
         conn = self._conn
         track = conn.out_track if conn else None
         return track is not None and track.is_paused
@@ -817,7 +902,8 @@ class VoiceClient(VoiceProtocol):
     def stop(self) -> None:
         """Stops playing audio, if applicable.
 
-        The ``after`` callback of the stopped source is called.
+        The ``after`` callback of the stopped source is called. A client that plays an
+        :class:`AudioBroadcast` leaves it (only this channel stops, the others go on).
         """
         future, self._player_future = self._player_future, None
         conn = self._conn
@@ -834,8 +920,10 @@ class VoiceClient(VoiceProtocol):
         -------
         :class:`dict`
             ``packets_sent``, ``bytes_sent``, ``underruns``, ``late_ticks``, ``bursts``,
-            ``resyncs``, ``silent_skipped``, ``receiving`` (whether other participants'
-            audio is received) and ``consumers`` (their number). Empty when not connected.
+            ``resyncs``, ``silent_skipped``, ``broadcast`` (whether the client plays an
+            :class:`AudioBroadcast`), ``broadcast_skipped`` (frames this channel skipped to
+            catch up with the broadcast), ``receiving`` (whether other participants' audio
+            is received) and ``consumers`` (their number). Empty when not connected.
         """
         conn = self._conn
         return conn.stats() if conn is not None else {}
@@ -843,7 +931,9 @@ class VoiceClient(VoiceProtocol):
     def pause(self) -> None:
         """Pauses the audio playing.
 
-        Nothing is sent while paused, so the speaking indicator goes out.
+        Nothing is sent while paused, so the speaking indicator goes out. A client that
+        plays an :class:`AudioBroadcast` pauses only this channel; the broadcast goes on
+        for the others.
         """
         conn = self._conn
         track = conn.out_track if conn else None
@@ -851,7 +941,11 @@ class VoiceClient(VoiceProtocol):
             track.pause()
 
     def resume(self) -> None:
-        """Resumes the audio playing."""
+        """Resumes the audio playing.
+
+        A channel that plays an :class:`AudioBroadcast` continues from the place the
+        broadcast is at now.
+        """
         conn = self._conn
         track = conn.out_track if conn else None
         if track is not None:
@@ -866,12 +960,17 @@ class VoiceClient(VoiceProtocol):
         ``vc.source = PCMVolumeTransformer(vc.source)``); the ``after`` callback and
         the paused state are kept.
 
+        While the client plays an :class:`AudioBroadcast` this is the source of the
+        broadcast, and it can only be changed with :attr:`AudioBroadcast.source`.
+
         Raises
         ------
         TypeError
             The new source is not an :class:`AudioSource` (setter).
         ValueError
             The client is not playing anything (setter).
+        ClientException
+            The client plays a broadcast (setter).
         """
         conn = self._conn
         track = conn.out_track if conn else None
@@ -884,6 +983,10 @@ class VoiceClient(VoiceProtocol):
 
         conn = self._conn
         track = conn.out_track if conn else None
+        if track is not None and track.broadcast is not None:
+            raise ClientException(
+                "the client plays a broadcast, change AudioBroadcast.source"
+            )
         if track is None or track.source is None:
             raise ValueError("the client is not playing anything")
         track.replace_source(value)
