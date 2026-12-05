@@ -122,6 +122,7 @@ To keep a bot with many rooms light:
   copied with ``-c:a copy`` without any re-encoding); ``FFmpegPCMAudio`` costs more, and ``PCMVolumeTransformer``
   costs more still because it scales every sample in Python;
 - set the volume in ffmpeg: ``FFmpegOpusAudio(..., options="-af volume=0.5")``;
+- if many channels play the same thing, use one ``AudioBroadcast`` (see below) instead of a ``vc.play()`` per channel: ffmpeg then runs once, not once per channel;
 - do not assign ``on_receive_track`` and do not record unless you need to;
 - on Linux and macOS run the bot on uvloop (``pip install pylolka[speed]``): ``uvloop.run(main())``
   where ``main`` does ``async with bot: await bot.start(TOKEN)``;
@@ -182,6 +183,51 @@ Recording starts when receiving is up; to not lose the beginning, turn receiving
 Recording and ``on_receive_track`` can be used together. Raw UDP helpers (``send_audio_packet``) are not
 available over WebRTC — use ``vc.play()`` with an audio source.
 
+Playing one track in many channels
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A radio or a music bot often plays the same thing in many channels at once. If every channel gets its own ``vc.play()``,
+the audio is read and encoded once per channel – on a hundred channels that is several CPU cores for ffmpeg alone.
+An ``AudioBroadcast`` reads and encodes the audio once and plays it in every channel you give it to:
+
+.. code:: py
+
+    radio = lolka.AudioBroadcast(no_subscriber="play")            # "pause" (the default) or "play"
+    radio.play(lolka.FFmpegOpusAudio(url), after=on_track_end)
+
+    vc = await channel.connect()
+    vc.play(radio, after=on_leave)   # this channel plays the broadcast from where it is right now
+    vc.pause(); vc.resume()          # only this channel
+    vc.stop()                        # takes only this channel out of the broadcast (on_leave(None))
+
+    radio.pause(); radio.resume(); radio.stop()   # in all channels at once
+
+- Volume is the same in all channels: for a PCM source (``FFmpegPCMAudio``) you can wrap it with
+  ``radio.source = lolka.PCMVolumeTransformer(radio.source)``, like ``vc.source``, but that costs CPU
+  (Opus sources cannot be wrapped: set the volume in ffmpeg instead).
+- ``radio.play()``, ``stop()``, ``pause()``, ``resume()`` and ``source`` work in all channels at once; ``after`` is called
+  once per track, with the same rules as for ``vc.play()``. When a track ends the channels stay in the broadcast, so the next
+  ``radio.play()`` – for example from ``after`` – goes to all of them.
+- ``vc.play(radio)`` adds a channel and ``vc.stop()`` takes only that channel out; ``after`` of ``vc.play(radio, after=...)`` is
+  called once, when the channel leaves the broadcast (not at the end of a track). ``vc.pause()`` mutes only this channel,
+  and after ``vc.resume()`` it plays from where the broadcast is now, not from where it was paused.
+- A channel that joins in the middle of a track hears it from the current place. A channel that cannot keep up skips ahead
+  and the other channels are not affected.
+- ``no_subscriber`` says what happens while nobody listens. With ``'pause'`` the broadcast waits for a listener, so a queue
+  of files does not move on unheard. With ``'play'`` it keeps reading, so a listener who joins hears the live stream and not
+  what was read half an hour ago – use it for a radio.
+- The audio settings are shared by all channels: the volume and the encoder parameters of ``radio.play()`` apply to
+  everybody, and the ``vc.play()`` encoder parameters are ignored for a broadcast. Different volume per channel needs a
+  separate source for each channel.
+- ``vc.play(radio, wait_finish=True)`` returns a future that is resolved when the channel leaves the broadcast, and
+  ``vc.elapsed()`` is the time the broadcast has played its current track.
+- ``vc.broadcast`` is the broadcast of the client, ``radio.voice_clients`` are its channels, ``radio.stats()`` has the
+  counters of the broadcast and ``vc.stats()`` shows ``broadcast`` and ``broadcast_skipped``.
+- If ffmpeg dies, ``after(error)`` arrives once with the error, all channels go quiet but stay subscribed, and the next ``radio.play()``
+  sounds in all of them.
+- A broadcast works inside one process, and all its channels must belong to the same event loop. If the bot runs in several
+  processes, make a broadcast in each of them: the audio is then read once per process, not once per channel.
+
 What's new in 0.2.0
 -------------------
 
@@ -194,6 +240,7 @@ What's new in 0.2.0
   bot received and decoded everybody). Tracks of participants already in the channel are handed over on assignment.
 - One 20 ms timer per process instead of one per connection; no requests to Google STUN.
 - ``vc.stats()`` is new.
+- ``lolka.AudioBroadcast`` plays one track in many channels, reading and encoding it only once.
 
 Migrating from pycord
 ---------------------

@@ -47,6 +47,11 @@ Objects
 .. autoclass:: PCMVolumeTransformer
     :members:
 
+.. attributetable:: AudioBroadcast
+
+.. autoclass:: AudioBroadcast
+    :members:
+
 Opus Library
 ------------
 
