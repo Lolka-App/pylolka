@@ -1,0 +1,3 @@
+msgspec~=0.21.0
+aiohttp[speedups]
+uvloop>=0.19; sys_platform != 'win32'

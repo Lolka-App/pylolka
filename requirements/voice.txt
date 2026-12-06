@@ -1,0 +1,2 @@
+# Voice works out of the box: the native core ships inside the package, av is a base requirement.
+# This extra is kept empty for compatibility with `pip install pylolka[voice]`.
