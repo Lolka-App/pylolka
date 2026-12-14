@@ -16,6 +16,8 @@ These changes are available on the `master` branch, but have not yet been releas
 
 ### Fixed
 
+- Voice: the connection no longer hangs in the ready state after UDP to the voice server is lost; a lost transport closes the session the same way a dropped signaling connection does.
+
 ### Deprecated
 
 ### Removed
