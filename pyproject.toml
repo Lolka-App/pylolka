@@ -10,7 +10,7 @@ authors = [
     { name = "lolka" }
 ]
 description = "A Python wrapper for the lolka bot API (pycord-compatible fork)"
-readme = { content-type = "text/x-rst", file = "README.rst" }
+readme = { content-type = "text/markdown", file = "README.md" }
 requires-python = ">=3.10, <3.15"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -64,7 +64,7 @@ lolka = ["emojis.json", "bin/*.dll", "py.typed"]
 [tool.setuptools.dynamic]
 version = { attr = "lolka._version.__version__" }
 dependencies = { file = "requirements/_.txt" }
-readme = { content-type = "text/x-rst", file = "README.rst" }
+readme = { content-type = "text/markdown", file = "README.md" }
 
 [tool.setuptools.dynamic.optional-dependencies]
 docs = { file = "requirements/docs.txt" }
